@@ -104,11 +104,13 @@ celerybeat-schedule
 # Environments
 .env
 .venv
+.venv_*
 env/
 venv/
 ENV/
 env.bak/
 venv.bak/
+.flaresolverr.pid
 
 # Spyder project settings
 .spyderproject

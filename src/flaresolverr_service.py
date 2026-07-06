@@ -1,6 +1,8 @@
 import logging
+import os
 import platform
 import sys
+import threading
 import time
 from datetime import timedelta
 from html import escape
@@ -55,6 +57,21 @@ TURNSTILE_SELECTORS = [
 
 SHORT_TIMEOUT = 1
 SESSIONS_STORAGE = SessionsStorage()
+# Headed Chrome on macOS cannot reliably run overlapping solves; serialize browser work.
+_SOLVE_LOCK = threading.Lock()
+
+
+def _default_max_timeout_ms() -> int:
+    """When the client omits maxTimeout, use this (ms). Override with DEFAULT_MAX_TIMEOUT_MS."""
+    raw = os.environ.get("DEFAULT_MAX_TIMEOUT_MS", "").strip()
+    if raw:
+        try:
+            v = int(raw)
+            if v >= 1:
+                return v
+        except ValueError:
+            pass
+    return 60000
 
 
 def test_browser_installation():
@@ -112,7 +129,15 @@ def controller_v1_endpoint(req: V1RequestBase) -> V1ResponseBase:
     res.endTimestamp = int(time.time() * 1000)
     res.version = utils.get_flaresolverr_version()
     logging.debug(f"Response => POST /v1 body: {utils.object_to_dict(res)}")
-    logging.info(f"Response in {(res.endTimestamp - res.startTimestamp) / 1000} s")
+    duration_s = (res.endTimestamp - res.startTimestamp) / 1000
+    logging.info(f"Response in {duration_s} s")
+    # Prowlarr/Jackett default HttpClient timeout is often 60s; slow solves need a higher app-side limit.
+    if duration_s > 55:
+        logging.warning(
+            "This request took over 55s. If *arr shows "
+            "'HttpClient.Timeout of 60 seconds', raise the FlareSolverr request timeout in that app "
+            "(e.g. Prowlarr: Settings > Apps > FlareSolverr > show advanced > Request Timeout) to at least 120s."
+        )
     return res
 
 
@@ -127,7 +152,7 @@ def _controller_v1_handler(req: V1RequestBase) -> V1ResponseBase:
 
     # set default values
     if req.maxTimeout is None or int(req.maxTimeout) < 1:
-        req.maxTimeout = 60000
+        req.maxTimeout = _default_max_timeout_ms()
 
     # execute the command
     res: V1ResponseBase
@@ -229,33 +254,34 @@ def _cmd_sessions_destroy(req: V1RequestBase) -> V1ResponseBase:
 def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
     timeout = int(req.maxTimeout) / 1000
     driver = None
-    try:
-        if req.session:
-            session_id = req.session
-            ttl = timedelta(minutes=req.session_ttl_minutes) if req.session_ttl_minutes else None
-            session, fresh = SESSIONS_STORAGE.get(session_id, ttl)
+    with _SOLVE_LOCK:
+        try:
+            if req.session:
+                session_id = req.session
+                ttl = timedelta(minutes=req.session_ttl_minutes) if req.session_ttl_minutes else None
+                session, fresh = SESSIONS_STORAGE.get(session_id, ttl)
 
-            if fresh:
-                logging.debug(f"new session created to perform the request (session_id={session_id})")
+                if fresh:
+                    logging.debug(f"new session created to perform the request (session_id={session_id})")
+                else:
+                    logging.debug(f"existing session is used to perform the request (session_id={session_id}, "
+                                  f"lifetime={str(session.lifetime())}, ttl={str(ttl)})")
+
+                driver = session.driver
             else:
-                logging.debug(f"existing session is used to perform the request (session_id={session_id}, "
-                              f"lifetime={str(session.lifetime())}, ttl={str(ttl)})")
-
-            driver = session.driver
-        else:
-            driver = utils.get_webdriver(req.proxy)
-            logging.debug('New instance of webdriver has been created to perform the request')
-        return func_timeout(timeout, _evil_logic, (req, driver, method))
-    except FunctionTimedOut:
-        raise Exception(f'Error solving the challenge. Timeout after {timeout} seconds.')
-    except Exception as e:
-        raise Exception('Error solving the challenge. ' + str(e).replace('\n', '\\n'))
-    finally:
-        if not req.session and driver is not None:
-            if utils.PLATFORM_VERSION == "nt":
-                driver.close()
-            driver.quit()
-            logging.debug('A used instance of webdriver has been destroyed')
+                driver = utils.get_webdriver(req.proxy)
+                logging.debug('New instance of webdriver has been created to perform the request')
+            return func_timeout(timeout, _evil_logic, (req, driver, method))
+        except FunctionTimedOut:
+            raise Exception(f'Error solving the challenge. Timeout after {timeout} seconds.')
+        except Exception as e:
+            raise Exception('Error solving the challenge. ' + str(e).replace('\n', '\\n'))
+        finally:
+            if not req.session and driver is not None:
+                if utils.PLATFORM_VERSION == "nt":
+                    driver.close()
+                driver.quit()
+                logging.debug('A used instance of webdriver has been destroyed')
 
 
 def click_verify(driver: WebDriver, num_tabs: int = 1):

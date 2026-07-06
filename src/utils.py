@@ -175,7 +175,12 @@ def get_webdriver(proxy: dict = None) -> WebDriver:
         if os.name == 'nt':
             windows_headless = True
         else:
-            start_xvfb_display()
+            try:
+                start_xvfb_display()
+            except Exception as e:
+                logging.warning("Xvfb not available (%s), falling back to Chrome native headless mode", e)
+                # Chrome's --headless=new mode (used by undetected-chromedriver when headless=True)
+                # is less detectable than the old --headless flag and works without Xvfb
     # For normal headless mode:
     # options.add_argument('--headless')
 
@@ -320,9 +325,37 @@ def get_user_agent(driver=None) -> str:
     try:
         if driver is None:
             driver = get_webdriver()
-        USER_AGENT = driver.execute_script("return navigator.userAgent")
+        # Ensure a document exists; some headless builds return null userAgent otherwise.
+        try:
+            driver.set_page_load_timeout(30)
+            driver.get("about:blank")
+        except Exception:
+            pass
+        raw_ua = driver.execute_script("return navigator.userAgent")
+        if raw_ua is None:
+            raw_ua = ""
         # Fix for Chrome 117 | https://github.com/FlareSolverr/FlareSolverr/issues/910
-        USER_AGENT = re.sub('HEADLESS', '', USER_AGENT, flags=re.IGNORECASE)
+        USER_AGENT = re.sub('HEADLESS', '', raw_ua, flags=re.IGNORECASE)
+        if not USER_AGENT or not USER_AGENT.strip():
+            cv = get_chrome_major_version()
+            sysname = platform.system()
+            if sysname == "Darwin":
+                USER_AGENT = (
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    f"Chrome/{cv}.0.0.0 Safari/537.36"
+                )
+            elif sysname == "Windows":
+                USER_AGENT = (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    f"Chrome/{cv}.0.0.0 Safari/537.36"
+                )
+            else:
+                USER_AGENT = (
+                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                    f"Chrome/{cv}.0.0.0 Safari/537.36"
+                )
         return USER_AGENT
     except Exception as e:
         raise Exception("Error getting browser User-Agent. " + str(e))
