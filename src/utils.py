@@ -2,8 +2,10 @@ import json
 import logging
 import os
 import platform
+import plistlib
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import urllib.parse
@@ -267,16 +269,45 @@ def get_chrome_major_version() -> str:
             except Exception:
                 # Example: '104.0.5112.79'
                 complete_version = extract_version_nt_folder()
+    elif platform.system() == "Darwin":
+        complete_version = extract_version_macos_app(get_chrome_exe_path())
     else:
         chrome_path = get_chrome_exe_path()
-        process = os.popen(f'"{chrome_path}" --version')
-        # Example 1: 'Chromium 104.0.5112.79 Arch Linux\n'
-        # Example 2: 'Google Chrome 104.0.5112.79 Arch Linux\n'
-        complete_version = process.read()
-        process.close()
+        complete_version = extract_version_subprocess(chrome_path)
 
     CHROME_MAJOR_VERSION = complete_version.split('.')[0].split(' ')[-1]
     return CHROME_MAJOR_VERSION
+
+
+def extract_version_subprocess(exe_path: str) -> str:
+    # Example 1: 'Chromium 104.0.5112.79 Arch Linux\n'
+    # Example 2: 'Google Chrome 104.0.5112.79 Arch Linux\n'
+    try:
+        completed = subprocess.run(
+            [exe_path, "--version"],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        logging.warning("Timed out while detecting Chrome version from %s", exe_path)
+        return ""
+    return completed.stdout.strip()
+
+
+def extract_version_macos_app(exe_path: str) -> str:
+    contents_dir = os.path.dirname(os.path.dirname(exe_path))
+    info_plist = os.path.join(contents_dir, "Info.plist")
+    try:
+        with open(info_plist, "rb") as f:
+            version = plistlib.load(f).get("CFBundleShortVersionString", "")
+            if version:
+                return str(version)
+    except Exception as e:
+        logging.debug("Could not read Chrome version from %s: %s", info_plist, e)
+
+    return extract_version_subprocess(exe_path)
 
 
 def extract_version_nt_executable(exe_path: str) -> str:
